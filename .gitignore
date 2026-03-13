@@ -34,5 +34,5 @@ retrain_logs/
 performance_history.json
 *.joblib
 
-# Large data (keep the CSV tracked or use git-lfs)
-# sims_vsi_spatial_data.csv
+# Large data (too big for GitHub, keep locally)
+sims_vsi_spatial_data.csv
