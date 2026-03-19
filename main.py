@@ -42,7 +42,8 @@ def cmd_train(args):
     # Load data
     max_samples = args.max_samples
     print(f"\nLoading dataset (max_samples={max_samples})...")
-    samples = load_dataset(CSV_PATH, max_samples=max_samples)
+    data_path = getattr(args, "data_file", None) or CSV_PATH
+    samples = load_dataset(data_path, max_samples=max_samples)
     
     stats = dataset_stats(samples)
     print(f"\nDataset Statistics:")
@@ -308,6 +309,10 @@ def main():
     train_parser.add_argument(
         "--setup-rag", action="store_true",
         help="Also set up RAG vector store"
+    )
+    train_parser.add_argument(
+        "--data-file", type=str, default=None,
+        help="Path to CSV data file (default: sims_vsi_spatial_data.csv)"
     )
     
     # Evaluate command
