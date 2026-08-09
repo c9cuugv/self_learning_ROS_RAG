@@ -166,18 +166,24 @@ def cmd_self_learn(args):
     
     # Load fresh test data (simulating incoming questions)
     samples = load_dataset(CSV_PATH, max_samples=args.max_samples or 5000)
-    _, _, test = split_dataset(samples)
+    _, val, test = split_dataset(samples)
+    
+    # Hold back validation samples for checkpoint gating
+    validation_samples = val
+    print(f"\nHeld-out validation samples: {len(validation_samples)}")
     
     # Shuffle test to simulate random incoming questions
     random.seed(42)
     random.shuffle(test)
     episodes = min(args.episodes, len(test))
     
-    # Set up tracker
+    # Set up tracker with cooldown and plateau detection
     tracker = PerformanceTracker(
         window_size=args.window_size,
         threshold=args.threshold,
         history_file=HISTORY_FILE,
+        cooldown_episodes=args.cooldown,
+        plateau_patience=args.plateau_patience,
     )
     
     # Optional RAG setup
@@ -195,48 +201,96 @@ def cmd_self_learn(args):
             model=model,
             retriever=retriever,
             tracker=tracker,
+            model_dir=MODEL_DIR,
+            validation_samples=validation_samples,
         )
     else:
         retrainer = None
     
     print(f"\nRunning {episodes} episodes...")
     print(f"Window size: {args.window_size}")
-    print(f"Retrain threshold: {args.threshold}\n")
+    print(f"Retrain threshold: {args.threshold}")
+    print(f"Cooldown episodes: {args.cooldown}")
+    print(f"Plateau patience: {args.plateau_patience}\n")
     
-    for i, sample in enumerate(test[:episodes]):
-        # Make prediction
-        prediction, confidence = model.predict(sample.question)
+    BATCH_SIZE = 16
+    plateau_stopped = False
+    
+    for batch_start in range(0, episodes, BATCH_SIZE):
+        batch_end = min(batch_start + BATCH_SIZE, episodes)
+        batch_samples = test[batch_start:batch_end]
         
-        # Record outcome
-        tracker.record_prediction(
-            question=sample.question,
-            predicted=prediction,
-            actual=sample.answer,
-            confidence=confidence,
-        )
+        # Batch prediction for encoding efficiency
+        batch_questions = [s.question for s in batch_samples]
+        batch_results = model.predict_batch(batch_questions)
         
-        # Check for retraining
-        if retrainer and tracker.should_retrain():
-            result = retrainer.check_and_retrain()
-            if result:
-                print(f"\n  Episode {i+1}: Retraining triggered!")
-        
-        # Periodic status
-        if (i + 1) % 50 == 0:
-            streak = tracker.get_worst_streak()
-            snapshot = tracker.get_snapshot()
-            print(
-                f"  Episode {i+1}/{episodes} | "
-                f"Acc: {snapshot.accuracy:.3f} | "
-                f"MovAvg: {snapshot.moving_avg_accuracy:.3f} | "
-                f"Worst Streak: {streak.worst_sum} ({streak.severity})"
+        for j, (sample, (prediction, confidence)) in enumerate(
+            zip(batch_samples, batch_results)
+        ):
+            i = batch_start + j  # global episode index
+            
+            # Record outcome
+            tracker.record_prediction(
+                question=sample.question,
+                predicted=prediction,
+                actual=sample.answer,
+                confidence=confidence,
             )
+            
+            # Check for retraining
+            if retrainer:
+                result = retrainer.check_and_retrain()
+                if result:
+                    status = result.get("status")
+                    if status == "needs_more_data":
+                        print(
+                            f"\n🚩 Plateau reached at episode {i+1}. "
+                            f"Accuracy is {retrainer._best_accuracy:.2%}. "
+                            f"More diverse training data needed to improve further."
+                        )
+                        plateau_stopped = True
+                        break
+                    elif status == "cooldown":
+                        pass  # silently skip, tracker handles it
+                    else:
+                        print(f"\n  Episode {i+1}: Retraining triggered!")
+            
+            # Periodic status
+            if (i + 1) % 50 == 0:
+                streak = tracker.get_worst_streak()
+                snapshot = tracker.get_snapshot()
+                cooldown_str = (
+                    f"CD:{tracker._episodes_since_retrain}/{tracker.cooldown_episodes}"
+                )
+                best_str = (
+                    f"Best:{retrainer._best_accuracy:.3f}"
+                    if retrainer else ""
+                )
+                print(
+                    f"  Episode {i+1}/{episodes} | "
+                    f"Acc: {snapshot.accuracy:.3f} | "
+                    f"MovAvg: {snapshot.moving_avg_accuracy:.3f} | "
+                    f"Worst Streak: {streak.worst_sum} ({streak.severity}) | "
+                    f"{cooldown_str} | {best_str}"
+                )
+        
+        if plateau_stopped:
+            break
     
     # Final summary
     print("\n" + tracker.summary())
     
     if retrainer:
         print("\n" + retrainer.get_retrain_summary())
+        if not plateau_stopped:
+            # Final save for persistence
+            model.save(MODEL_DIR)
+            print(f"\nFinal model state saved to {MODEL_DIR}")
+        else:
+            print(
+                f"\n📊 Model NOT saved again (plateau). "
+                f"Best checkpoint is already on disk at {MODEL_DIR}"
+            )
 
 
 def cmd_demo_kadanes(args):
@@ -329,6 +383,14 @@ def main():
     sl_parser.add_argument("--window-size", type=int, default=200)
     sl_parser.add_argument("--threshold", type=int, default=-5)
     sl_parser.add_argument("--use-rag", action="store_true")
+    sl_parser.add_argument(
+        "--cooldown", type=int, default=20,
+        help="Episodes to wait between retraining attempts (default: 20)"
+    )
+    sl_parser.add_argument(
+        "--plateau-patience", type=int, default=5,
+        help="Consecutive no-improvement retrains before declaring plateau (default: 5)"
+    )
     
     # Demo Kadane's
     subparsers.add_parser("demo-kadanes", help="Demo Kadane's algorithm")

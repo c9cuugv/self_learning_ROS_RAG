@@ -1,0 +1,27 @@
+# Optional / heavy extras — NOT required for Branch A (geometry grounding),
+# the offline test suite, or CI. Installing these is unnecessary for Python
+# 3.14 development and several of them may not build/resolve on 3.14.
+#
+# Install only when you need the corresponding capability:
+#   pip install -r requirements-optional.txt
+#
+# Versions are left as compatible ranges (not exact pins) because these are
+# not part of the reproducible, pinned core in requirements.txt and their exact
+# resolvable versions depend on the target platform/Python.
+
+# --- Branch B vision grounding (heavy ML) ---------------------------------
+torch>=2.0.0
+sentence-transformers>=2.2.0
+
+# --- RAG vector store ------------------------------------------------------
+chromadb>=0.4.0
+
+# --- API server + Supabase persistence extras ------------------------------
+# Needed to run the FastAPI inference/logging service and to persist events to
+# a live Supabase instance. The self-learning code imports these lazily, so
+# they are not needed for offline tests.
+fastapi>=0.100.0
+uvicorn>=0.23.0
+supabase>=2.0.0
+pydantic>=2.0.0
+python-dotenv>=1.0.0

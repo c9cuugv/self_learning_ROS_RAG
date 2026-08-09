@@ -77,17 +77,34 @@ class PerformanceTracker:
         threshold: int = -5,
         adaptive_threshold: bool = True,
         history_file: Optional[str] = None,
+        cooldown_episodes: int = 20,
+        plateau_patience: int = 5,
+        plateau_min_delta: float = 0.01,
+        sink: Optional[object] = None,
     ):
         self.window_size = window_size
         self.base_threshold = threshold
         self.adaptive_threshold = adaptive_threshold
         self.history_file = history_file
+        self.cooldown_episodes = cooldown_episodes
+        self.plateau_patience = plateau_patience
+        self.plateau_min_delta = plateau_min_delta
+        # Optional persistence sink (e.g. SupabasePersistence). None by default
+        # so existing behaviour/tests are unchanged when no sink is provided.
+        self.sink = sink
         
         self.predictions: list[PredictionRecord] = []
         self.scores: list[int] = []
         self._total_correct = 0
         self._total_predictions = 0
         self._retraining_count = 0
+        
+        # Cooldown: episodes elapsed since last retrain
+        self._episodes_since_retrain: int = cooldown_episodes  # start ready
+        
+        # Plateau detection: track accuracy after each retrain cycle
+        self._retrain_accuracy_history: list[float] = []
+        self._plateau_reached = False
         
         # Load existing history if available
         if history_file and os.path.exists(history_file):
@@ -99,6 +116,8 @@ class PerformanceTracker:
         predicted: str,
         actual: str,
         confidence: float = 0.0,
+        branch: Optional[str] = None,
+        scene_id: Optional[str] = None,
     ) -> PredictionRecord:
         """
         Record a new prediction and its outcome.
@@ -108,6 +127,8 @@ class PerformanceTracker:
             predicted: Model's predicted answer ('left'/'right')
             actual: The correct answer ('left'/'right')
             confidence: Model's confidence score (0-1)
+            branch: Grounding branch identifier (for optional sink persistence)
+            scene_id: Scene identifier (for optional sink persistence)
         
         Returns:
             The recorded PredictionRecord
@@ -128,6 +149,7 @@ class PerformanceTracker:
         self.predictions.append(record)
         self.scores.append(score)
         self._total_predictions += 1
+        self._episodes_since_retrain += 1
         if correct:
             self._total_correct += 1
         
@@ -138,6 +160,13 @@ class PerformanceTracker:
         # Auto-save history
         if self.history_file and self._total_predictions % 50 == 0:
             self._save_history()
+        
+        # Optional persistence hook (never breaks the local loop).
+        if self.sink is not None:
+            try:
+                self.sink.on_prediction(record, branch, scene_id)
+            except Exception:  # noqa: BLE001 - local loop is source of truth
+                pass
         
         return record
     
@@ -155,13 +184,38 @@ class PerformanceTracker:
         t = threshold or self._current_threshold()
         return find_all_bad_streaks(self.scores, threshold=t)
     
+    @property
+    def in_cooldown(self) -> bool:
+        """Whether we are still in the cooldown period after a retrain."""
+        return self._episodes_since_retrain < self.cooldown_episodes
+    
+    @property
+    def data_plateau_reached(self) -> bool:
+        """
+        Whether the model has plateaued and needs more/different data.
+        
+        True when the last `plateau_patience` retrains haven't improved
+        accuracy by more than `plateau_min_delta`.
+        """
+        return self._plateau_reached
+    
     def should_retrain(self) -> bool:
         """
         Check if the model should be retrained based on Kadane's analysis.
         
-        Returns True if the worst streak exceeds the threshold.
+        Returns True only if:
+        1. We have enough scores
+        2. The worst streak exceeds the threshold
+        3. We are NOT in the cooldown period
+        4. We have NOT reached a data plateau
         """
         if len(self.scores) < 5:
+            return False
+        
+        if self.in_cooldown:
+            return False
+        
+        if self._plateau_reached:
             return False
         
         streak = self.get_worst_streak()
@@ -187,7 +241,22 @@ class PerformanceTracker:
         return [p for p in recent if not p.correct]
     
     def get_snapshot(self) -> PerformanceSnapshot:
-        """Get a snapshot of current performance metrics."""
+        """
+        Get a snapshot of current performance metrics.
+        
+        When an optional persistence sink is configured, the snapshot is also
+        emitted to it (never breaking the local loop).
+        """
+        snapshot = self._build_snapshot()
+        if self.sink is not None:
+            try:
+                self.sink.on_snapshot(snapshot)
+            except Exception:  # noqa: BLE001 - local loop is source of truth
+                pass
+        return snapshot
+    
+    def _build_snapshot(self) -> PerformanceSnapshot:
+        """Build a performance snapshot without any side effects."""
         streak = self.get_worst_streak()
         
         # Moving average over last 20 predictions
@@ -209,16 +278,41 @@ class PerformanceTracker:
             needs_retraining=self.should_retrain(),
         )
     
-    def mark_retrained(self):
+    def mark_retrained(self, post_retrain_accuracy: Optional[float] = None):
         """
         Mark that retraining has occurred.
         
         Keeps the history but resets the scores window to start
-        fresh evaluation of the retrained model.
+        fresh evaluation of the retrained model.  Tracks accuracy
+        for plateau detection.
+        
+        Args:
+            post_retrain_accuracy: Accuracy measured after retraining on
+                                   held-out data.  Used for plateau detection.
         """
         self._retraining_count += 1
+        self._episodes_since_retrain = 0  # restart cooldown
         # Keep last 10 scores as a warm start
         self.scores = self.scores[-10:] if len(self.scores) > 10 else self.scores[:]
+        
+        # Plateau detection
+        if post_retrain_accuracy is not None:
+            self._retrain_accuracy_history.append(post_retrain_accuracy)
+            self._check_plateau()
+    
+    def _check_plateau(self):
+        """Check if retrain accuracy has plateaued."""
+        hist = self._retrain_accuracy_history
+        if len(hist) < self.plateau_patience:
+            return
+        
+        recent = hist[-self.plateau_patience:]
+        best_recent = max(recent)
+        worst_recent = min(recent)
+        
+        # If the spread over the last N retrains is tiny, we've plateaued
+        if best_recent - worst_recent < self.plateau_min_delta:
+            self._plateau_reached = True
     
     def _current_threshold(self) -> int:
         """Get the current threshold (possibly adaptive)."""
@@ -264,7 +358,9 @@ class PerformanceTracker:
     
     def summary(self) -> str:
         """Return a human-readable performance summary."""
-        snapshot = self.get_snapshot()
+        # Use the side-effect-free builder so viewing a summary does not emit
+        # a snapshot to the persistence sink.
+        snapshot = self._build_snapshot()
         streak = snapshot.worst_streak
         
         lines = [
@@ -274,7 +370,15 @@ class PerformanceTracker:
             f"Moving Avg (last 20): {snapshot.moving_avg_accuracy:.2%}",
             f"Cumulative Score: {snapshot.cumulative_score}",
             f"Retraining Count: {self._retraining_count}",
+            f"In Cooldown: {self.in_cooldown} ({self._episodes_since_retrain}/{self.cooldown_episodes} episodes)",
+            f"Plateau Reached: {self._plateau_reached}",
         ]
+        
+        if self._retrain_accuracy_history:
+            lines.append(
+                f"Retrain Accuracy History: "
+                f"{[f'{a:.4f}' for a in self._retrain_accuracy_history[-10:]]}"
+            )
         
         if streak and streak.streak_length > 0:
             lines.extend([
