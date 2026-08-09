@@ -180,16 +180,16 @@ rewrites it — only regression and property tests are added around it.
 
 ### Phase 2 — Prime Agent Integration (GATED: do not start until Task 15 shows measured Held-Out Accuracy > 0.60; blocked entirely under Branch C)
 
-- [ ] 16. Phase 2 gating enforcement and documentation
-  - [ ] 16.1 Implement the Phase 2 gate check
+- [x] 16. Phase 2 gating enforcement and documentation
+  - [x] 16.1 Implement the Phase 2 gate check
     - Block Phase 2 Prime Agent integration while measured Held-Out Accuracy is not > 0.60 on ≥200 labelled samples; block entirely when the Grounding_Decision is Branch C and record the block as a documented Branch C outcome
     - _Requirements: 14.1, 14.2, 14.3_
-  - [ ] 16.2 Document Prime Agent as a non-accuracy agentic layer
+  - [x] 16.2 Document Prime Agent as a non-accuracy agentic layer
     - Add docs stating Prime Agent adds agentic self-improvement and its activation does not by itself change model Held-Out Accuracy; grounding (Phase 1) is the prerequisite
     - _Requirements: 14.4_
 
-- [ ] 17. Implement the Prime Agent adapter and integration modes
-  - [ ] 17.1 Implement `agent/prime_adapter.py` `PrimeAgentAdapter`
+- [x] 17. Implement the Prime Agent adapter and integration modes
+  - [x] 17.1 Implement `agent/prime_adapter.py` `PrimeAgentAdapter`
     - Wrap the external Prime Agent harness as the sole boundary (no other component invokes Prime Agent directly); register skills as Python code in the persistent kernel; implement answerer-and-critic mode (uses the grounded model via `/api/predict` as a callable tool) and self-improvement mode (inspects Kadane's streaks + training-run history), enforcing exactly one active mode at a time
     - Execute all agent-generated actions inside the sandbox in every mode; apply external effects only through a defined allow-listed interface; on tool/skill failure abort the action, return an error indication, and preserve system state
     - _Requirements: 15.1, 15.2, 15.3, 15.4, 15.5, 15.6, 15.7, 15.8_
@@ -197,8 +197,8 @@ rewrites it — only regression and property tests are added around it.
     - Single-active-mode enforcement, sandbox-only action execution, allow-listed effect boundary, and failure-abort-with-state-preserved
     - _Requirements: 15.2, 15.5, 15.8_
 
-- [ ] 18. Implement Agent Budget, fail-closed behaviour, scoped credentials, and sandbox enforcement
-  - [ ] 18.1 Implement `agent/budget.py` and integrate into the adapter
+- [x] 18. Implement Agent Budget, fail-closed behaviour, scoped credentials, and sandbox enforcement
+  - [x] 18.1 Implement `agent/budget.py` and integrate into the adapter
     - Enforce an operator-configured `Agent_Budget` (max cumulative tokens + max compute-spend per window); reject activity before execution when it would exceed the budget, retaining window totals
     - Fail closed on frontier-LLM/sandbox timeout (default 30s) or budget exhaustion by halting agent activity while Phase-1 continues; record an operator-visible fail-closed event indicating the trigger
     - Execute all agent-generated Python only inside the sandbox; reject execution submitted outside it; provision the sandbox with no production DB write credentials, accessing external resources only via a scoped, operation-restricted API key

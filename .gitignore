@@ -45,3 +45,6 @@ data/simsvsi/annos/
 
 # Installed third-party agent skills (reproducible via `npx impeccable skills install`)
 .kiro/skills/
+
+# Generated graph analysis output
+graphify-out/
