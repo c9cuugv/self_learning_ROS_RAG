@@ -36,3 +36,15 @@ performance_history.json
 
 # Large data (too big for GitHub, keep locally)
 sims_vsi_spatial_data.csv
+
+# Downloaded SIMS-VSI dataset artifacts (large; obtain via HuggingFace, not git)
+data/simsvsi/*.parquet
+data/simsvsi/*.tar.zst
+data/simsvsi/*.jsonl
+data/simsvsi/annos/
+
+# Installed third-party agent skills (reproducible via `npx impeccable skills install`)
+.kiro/skills/
+
+# Generated graph analysis output
+graphify-out/

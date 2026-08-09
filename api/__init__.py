@@ -11,15 +11,22 @@ Security:
 
 import os
 import secrets
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from dotenv import load_dotenv
 from api.routes import router
+from api import inference as inference_module
 
+# Load .env (python-dotenv is optional; degrade to a no-op when absent so the
+# app stays importable without the dotenv extra).
+try:  # pragma: no cover - trivial import shim
+    from dotenv import load_dotenv
+except Exception:  # ImportError or any load failure
+    def load_dotenv(*_args, **_kwargs):  # type: ignore
+        return False
 
-# Load .env
 load_dotenv(os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env"))
 
 # API key for authentication — set in .env or auto-generated on first run
@@ -31,10 +38,28 @@ if not API_KEY:
     print(f"   Add this to your .env file to persist it.\n")
 
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    """Load the grounded model once at startup when ``MODEL_DIR`` is configured.
+
+    The model is loaded exactly once and reused for all requests (R8.1). If
+    ``MODEL_DIR`` is set but the model cannot be loaded, the error propagates
+    so the service fails to start rather than serving un-backed predictions
+    (R8.2). When ``MODEL_DIR`` is unset the service stays unconfigured and
+    ``/api/predict`` responds 503 until a model is provided.
+    """
+    model_dir = os.environ.get("MODEL_DIR", "")
+    if model_dir and inference_module.get_inference_service() is None:
+        # Propagates ModelUnavailableError on failure (fail-to-start).
+        inference_module.configure_inference_service(model_dir)
+    yield
+
+
 app = FastAPI(
     title="Self-Learning Spatial Reasoning API",
     description="REST API for predictions, performance tracking, and training runs — backed by Supabase.",
     version="1.0.0",
+    lifespan=_lifespan,
 )
 
 # CORS: only allow localhost by default — add your frontend domain if needed

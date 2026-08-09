@@ -52,20 +52,50 @@ class SelfLearningRetrainer:
         retriever: SpatialRetriever,
         tracker: PerformanceTracker,
         log_dir: str = "./retrain_logs",
+        model_dir: str = "./saved_models",
+        validation_samples: list = None,
+        sink: Optional[object] = None,
     ):
         self.model = model
         self.retriever = retriever
         self.tracker = tracker
         self.log_dir = log_dir
+        self.model_dir = model_dir
+        self.validation_samples = validation_samples or []
+        # Optional persistence sink (e.g. SupabasePersistence). None by default
+        # so existing behaviour/tests are unchanged when no sink is provided.
+        self.sink = sink
         self._retrain_history: list[dict] = []
+        
+        # Best accuracy seen this session (for checkpoint gating)
+        self._best_accuracy: float = 0.0
+        self._accepted_count: int = 0
+        self._rejected_count: int = 0
+        
+        # Measure initial accuracy if we have validation samples
+        if self.validation_samples:
+            initial_metrics = self.model.evaluate(self.validation_samples)
+            self._best_accuracy = initial_metrics['accuracy']
+            print(f"📊 Initial validation accuracy: {self._best_accuracy:.4f}")
     
     def check_and_retrain(self) -> Optional[dict]:
         """
         Check if retraining is needed and perform it if so.
         
         Returns:
-            Retraining metrics dict if retraining was performed, None otherwise
+            - Retraining metrics dict if retraining was performed
+            - {'status': 'needs_more_data'} if plateau reached
+            - {'status': 'cooldown'} if in cooldown
+            - None if no retraining needed
         """
+        # Check plateau first
+        if self.tracker.data_plateau_reached:
+            return {"status": "needs_more_data"}
+        
+        # Check cooldown
+        if self.tracker.in_cooldown:
+            return {"status": "cooldown"}
+        
         if not self.tracker.should_retrain():
             return None
         
@@ -145,15 +175,58 @@ class SelfLearningRetrainer:
         
         # Step 3: Fine-tune
         if unique_samples:
+            # Measure pre-fine-tune accuracy on validation set
+            pre_accuracy = 0.0
+            if self.validation_samples:
+                pre_metrics = self.model.evaluate(self.validation_samples)
+                pre_accuracy = pre_metrics['accuracy']
+                print(f"   Pre-fine-tune validation accuracy: {pre_accuracy:.4f}")
+            
             metrics = self.model.fine_tune(
                 unique_samples,
                 learning_rate=lr,
             )
+            
+            # Measure post-fine-tune accuracy on validation set
+            post_accuracy = 0.0
+            accepted = False
+            if self.validation_samples:
+                post_metrics = self.model.evaluate(self.validation_samples)
+                post_accuracy = post_metrics['accuracy']
+                metrics['pre_val_accuracy'] = pre_accuracy
+                metrics['post_val_accuracy'] = post_accuracy
+                print(f"   Post-fine-tune validation accuracy: {post_accuracy:.4f}")
+                
+                # Only save if we improved over the session's best
+                if post_accuracy > self._best_accuracy:
+                    self._best_accuracy = post_accuracy
+                    self._accepted_count += 1
+                    accepted = True
+                    self.model.save(self.model_dir)
+                    print(f"   ✅ Improvement! Model saved (best: {self._best_accuracy:.4f})")
+                else:
+                    self._rejected_count += 1
+                    # Roll back: reload the previous best checkpoint
+                    self.model.load(self.model_dir)
+                    print(
+                        f"   ❌ No improvement ({post_accuracy:.4f} <= {self._best_accuracy:.4f}). "
+                        f"Rolled back to previous checkpoint."
+                    )
+            else:
+                # No validation samples — always persist (legacy behavior)
+                self.model.save(self.model_dir)
+                accepted = True
+                print(f"   Model persisted to {self.model_dir}")
+            
+            metrics['accepted'] = accepted
         else:
-            metrics = {"fine_tune_accuracy": 0, "fine_tune_samples": 0}
+            metrics = {"fine_tune_accuracy": 0, "fine_tune_samples": 0, "accepted": False}
+            post_accuracy = 0.0
         
-        # Step 4: Mark as retrained in tracker
-        self.tracker.mark_retrained()
+        # Step 4: Mark as retrained in tracker (with accuracy for plateau detection)
+        self.tracker.mark_retrained(
+            post_retrain_accuracy=post_accuracy if self.validation_samples else None
+        )
         
         # Step 5: Log the event
         log_entry = {
@@ -165,11 +238,22 @@ class SelfLearningRetrainer:
             "finetune_samples": len(unique_samples),
             "learning_rate": lr,
             "metrics": metrics,
+            "best_accuracy": self._best_accuracy,
         }
         self._retrain_history.append(log_entry)
         self._save_log(log_entry)
         
-        print(f"✅ Retraining complete. Metrics: {metrics}")
+        # Emit the completed training run to the optional persistence sink.
+        # The validation-gate decision above is unchanged; this only reports it.
+        # log_entry carries severity + streak fields, and metrics carries the
+        # accept decision and pre/post validation accuracy.
+        if self.sink is not None:
+            try:
+                self.sink.on_training_run(log_entry)
+            except Exception:  # noqa: BLE001 - loop must never crash on persistence
+                pass
+        
+        print(f"{'✅' if metrics.get('accepted') else '⏭️ '} Retraining complete. Metrics: {metrics}")
         return log_entry
     
     def _save_log(self, entry: dict):
@@ -190,13 +274,21 @@ class SelfLearningRetrainer:
         if not self._retrain_history:
             return "No retraining events yet."
         
-        lines = [f"Total retraining events: {self.retrain_count}"]
+        lines = [
+            f"Total retraining events: {self.retrain_count}",
+            f"  Accepted (model improved): {self._accepted_count}",
+            f"  Rejected (rolled back):    {self._rejected_count}",
+            f"  Best validation accuracy:  {self._best_accuracy:.4f}",
+            f"  Plateau reached:           {self.tracker.data_plateau_reached}",
+        ]
         for i, entry in enumerate(self._retrain_history, 1):
+            accepted_str = '✅' if entry.get('metrics', {}).get('accepted') else '❌'
             lines.append(
                 f"  {i}. {entry['timestamp']} | "
                 f"severity: {entry['severity']} | "
                 f"streak: {entry['streak_sum']} | "
-                f"samples: {entry['finetune_samples']}"
+                f"samples: {entry['finetune_samples']} | "
+                f"{accepted_str}"
             )
         
         return "\n".join(lines)

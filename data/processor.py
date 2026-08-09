@@ -12,7 +12,63 @@ import os
 import json
 import random
 from dataclasses import dataclass, field, asdict
-from typing import Optional
+from typing import Optional, Literal
+
+import numpy as np
+
+
+# ---------------------------------------------------------------------------
+# Grounding data structures (Phase 1)
+# ---------------------------------------------------------------------------
+
+# The grounding branch selected by the data-availability spike.
+Branch = Literal["A_geometry", "B_vision", "C_ungrounded"]
+
+
+@dataclass
+class ScenePose:
+    """Branch A: observer/camera pose + target position in the world frame.
+
+    All vectors are (x, y, z) tuples in world coordinates. ``facing_dir`` is
+    the direction the observer faces (not necessarily unit length) and
+    ``up_dir`` is the world up axis used to fix handedness.
+    """
+    observer_pos: tuple[float, float, float]
+    facing_dir: tuple[float, float, float]
+    up_dir: tuple[float, float, float]
+    target_pos: tuple[float, float, float]
+
+
+@dataclass
+class GroundingPayload:
+    """What the extractor / loader was able to obtain for a sample.
+
+    ``available == False`` marks the sample as ungroundable (Branch C for that
+    sample); such samples must never reach the model.
+    """
+    branch: Branch
+    pose: Optional[ScenePose] = None            # Branch A
+    frame_embedding: Optional[np.ndarray] = None  # Branch B (vision encoder out)
+    available: bool = True                        # False => ungroundable
+
+
+@dataclass
+class GroundedFeatureVector:
+    """Model input: text embedding concatenated with grounding features.
+
+    ``text_emb`` may be an empty array when no text encoder is configured
+    (geometry-only operation); ``concat()`` then returns the grounding
+    features alone. Concatenation order is always text first, grounding
+    second (Requirement 5.1).
+    """
+    text_emb: np.ndarray
+    grounding_feats: np.ndarray
+    branch: Branch
+
+    def concat(self) -> np.ndarray:
+        text = np.asarray(self.text_emb, dtype=float).ravel()
+        feats = np.asarray(self.grounding_feats, dtype=float).ravel()
+        return np.concatenate([text, feats])
 
 
 @dataclass
@@ -27,6 +83,9 @@ class SpatialSample:
     question_type: str
     video_path: str = ""
     source_file: str = ""
+    # --- new grounding fields (additive, backward-compatible) ---
+    scene_id: str = ""                                # links sample to a scene/room
+    grounding: Optional[GroundingPayload] = None      # attached by extractor/loader
 
 
 def extract_spatial_features(question: str) -> dict:
